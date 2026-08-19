@@ -163,10 +163,15 @@ export async function listXmls(): Promise<XmlPreset[]> {
  *  Accepts a single File or a list — the local path uses additional files
  *  as mesh assets and runs the in-browser preprocessor. The backend path
  *  uploads only the first .xml (server-side meshes aren't transmitted). */
-export async function uploadXml(files: File | File[]) {
-  if (!(await backendOk())) return local.uploadXml(files);
+export async function uploadXml(files: File | File[], entryName?: string) {
+  if (!(await backendOk())) return local.uploadXml(files, entryName);
   const list = Array.isArray(files) ? files : [files];
-  const xmlFile = list.find((f) => f.name.toLowerCase().endsWith(".xml")) ?? list[0];
+  const isXml = (f: File) => f.name.toLowerCase().endsWith(".xml");
+  const wanted = entryName?.split("/").pop()?.toLowerCase();
+  const xmlFile =
+    (wanted && list.find((f) => f.name.toLowerCase() === wanted)) ||
+    list.find(isXml) ||
+    list[0];
   const form = new FormData();
   form.append("file", xmlFile);
   const resp = await fetch(`${BASE}/api/load-xml`, { method: "POST", body: form });

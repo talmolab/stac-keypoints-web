@@ -54,6 +54,15 @@ export default function Toolbar() {
   const ikProgress = useStore((s) => s.ikProgress);
   const requestIkCancel = useStore((s) => s.requestIkCancel);
 
+  // Backend availability gates the few actions that have no in-browser
+  // fallback (server-side H5 loading, non-rat ACM trials), and decides how a
+  // meshful XML has to be loaded. Default to `true` so buttons stay enabled
+  // until the probe resolves, avoiding a flicker.
+  const [hasBackend, setHasBackend] = useState(true);
+  useEffect(() => {
+    api.isBackendAvailable().then(setHasBackend).catch(() => setHasBackend(false));
+  }, []);
+
   const finishXmlLoad = useCallback(async (
     data: any, fallbackPath: string, fallbackBasename: string,
     hasDemoData = false,
@@ -73,6 +82,24 @@ export default function Toolbar() {
     setBodyTransforms(transforms);
   }, [setXmlData, setBodyTransforms]);
 
+  // Upload a folder selection, resolving which XML in it is the model. Real
+  // model folders hold several (variants, scene fragments, `<include>`d
+  // bodies); `entryName` short-circuits the question when the caller already
+  // knows, and otherwise we ask rather than failing the upload.
+  const uploadFolder = useCallback(async (files: File[], entryName?: string) => {
+    let data = await api.uploadXml(files, entryName);
+    if (data.xmlCandidates?.length) {
+      const choice = prompt(
+        `${data.xmlCandidates.length} models in this folder — type the one to load:\n\n` +
+        data.xmlCandidates.join("\n"),
+        data.xmlCandidates[0],
+      );
+      if (!choice) { setIkStatus("Load cancelled."); return null; }
+      data = await api.uploadXml(files, choice.trim());
+    }
+    return data;
+  }, [setIkStatus]);
+
   const handleLoadXml = useCallback(async () => {
     const file = await pickFile(".xml");
     if (!file) return;
@@ -80,11 +107,25 @@ export default function Toolbar() {
     // body-transform / align calls reuse the same model.
     const data = await api.uploadXml(file);
     if (data.error && /mesh|asset|folder/i.test(data.error)) {
-      // Standalone mode flagged missing meshes — re-prompt for the model dir.
+      if (hasBackend) {
+        // The backend copied the XML to /tmp, so its relative `assets/…` mesh
+        // paths no longer resolve. Uploading the folder won't help — only the
+        // server-side path does. Point there instead of looping the user
+        // through a picker that cannot succeed.
+        alert(
+          `${file.name} references external mesh files, which don't survive an upload to the server's temp dir.\n\n` +
+          "Load it via Load ▾ → Presets, or Load ▾ → Custom path… with its absolute path on the backend host.",
+        );
+        setIkStatus("XML needs external meshes — load it by server-side path.");
+        return;
+      }
+      // Standalone mode flagged missing meshes — re-prompt for the model dir,
+      // naming the XML the user already chose so we don't ask twice.
       setIkStatus("XML references mesh files. Pick the model's folder…");
       const files = await pickFiles(".xml", true);
       if (files.length === 0) { setIkStatus("Load cancelled."); return; }
-      const data2 = await api.uploadXml(files);
+      const data2 = await uploadFolder(files, file.name);
+      if (!data2) return;
       await finishXmlLoad(data2, file.name, file.name);
       if (data2.preprocessReport) {
         const r = data2.preprocessReport;
@@ -93,21 +134,25 @@ export default function Toolbar() {
       return;
     }
     await finishXmlLoad(data, file.name, file.name);
-  }, [finishXmlLoad, setIkStatus]);
+  }, [finishXmlLoad, setIkStatus, hasBackend, uploadFolder]);
 
   const handleLoadXmlFolder = useCallback(async () => {
     const files = await pickFiles(".xml", true);
     if (files.length === 0) return;
-    const xmlFile = files.find((f) => f.name.toLowerCase().endsWith(".xml"));
-    if (!xmlFile) { setIkStatus("No .xml file in selected folder."); return; }
-    setIkStatus("Preprocessing meshful XML…");
-    const data = await api.uploadXml(files);
-    await finishXmlLoad(data, xmlFile.name, xmlFile.name);
+    if (!files.some((f) => f.name.toLowerCase().endsWith(".xml"))) {
+      setIkStatus("No .xml file in selected folder.");
+      return;
+    }
+    setIkStatus("Loading model folder…");
+    const data = await uploadFolder(files);
+    if (!data) return;
+    const name = data.xmlPath ?? "model";
+    await finishXmlLoad(data, name, name);
     if (data.preprocessReport) {
       const r = data.preprocessReport;
-      setIkStatus(`Loaded ${xmlFile.name} (preprocessed ${r.nReplaced} mesh geom(s) → ${r.nCapsule} capsule, ${r.nSphere} sphere).`);
+      setIkStatus(`Loaded ${name} (preprocessed ${r.nReplaced} mesh geom(s) → ${r.nCapsule} capsule, ${r.nSphere} sphere).`);
     }
-  }, [finishXmlLoad, setIkStatus]);
+  }, [finishXmlLoad, setIkStatus, uploadFolder]);
 
   // Path-based load. Needed for models whose XML references external assets
   // by relative path (most non-rat models pull in mesh OBJs from `assets/`),
@@ -143,14 +188,6 @@ export default function Toolbar() {
   const [xmlPresets, setXmlPresets] = useState<api.XmlPreset[]>([]);
   useEffect(() => {
     api.listXmls().then(setXmlPresets).catch(() => setXmlPresets([]));
-  }, []);
-
-  // Backend availability gates the few actions that have no in-browser
-  // fallback (server-side H5 loading, non-rat ACM trials). Default to `true`
-  // so buttons stay enabled until the probe resolves, avoiding a flicker.
-  const [hasBackend, setHasBackend] = useState(true);
-  useEffect(() => {
-    api.isBackendAvailable().then(setHasBackend).catch(() => setHasBackend(false));
   }, []);
 
   const handleCustomPath = useCallback(async () => {
@@ -428,7 +465,7 @@ export default function Toolbar() {
               label="Load XML folder…"
               onSelect={handleLoadXmlFolder}
               close={close}
-              title="Pick a model folder (XML + .obj/.stl meshes). Meshes are baked into capsules client-side."
+              title="Pick a model folder (XML + .obj/.stl meshes). Real mesh geometry when it compiles, capsules as a fallback."
             />
             {xmlPresets.length > 0 && (
               <>

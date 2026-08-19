@@ -17,6 +17,7 @@ import {
 import { loadKeypointsFromBytes } from "./h5KeypointsLoader";
 import { dumpStacYaml, dumpStacUiSidecar } from "./yamlConfig";
 import { preprocessMeshfulXml } from "./preprocessMeshfulXml";
+import { selectEntryXml } from "./xmlEntry";
 import { procrustesScaled } from "./procrustes";
 
 const cachedAcm: Record<string, unknown> = {};
@@ -116,19 +117,39 @@ export async function loadXml(path?: string) {
  *    - one File ending in `.xml`            → loaded as-is
  *    - many Files (one .xml + assets)       → preprocess, then load
  *
+ *  A folder selection routinely carries several XMLs — model variants, scene
+ *  fragments, and the bodies a wrapper `<include>`s. `entryName` names the one
+ *  to load; without it we drop `<include>` targets and take the survivor, or
+ *  hand the remaining candidates back so the caller can ask. The XMLs we
+ *  didn't pick stay in the asset map, since `<include>` needs them staged.
+ *
  *  When `files[i].webkitRelativePath` is set (folder picker), it's used as
  *  the relative path for asset staging; otherwise asset names default to
  *  the file's basename and we assume meshes are siblings of the XML. */
-export async function uploadXml(files: File | File[]) {
+export async function uploadXml(files: File | File[], entryName?: string) {
   const list = Array.isArray(files) ? files : [files];
   if (list.length === 0) return { error: "No files supplied." };
 
   const xmlFiles = list.filter((f) => f.name.toLowerCase().endsWith(".xml"));
   if (xmlFiles.length === 0) return { error: "No .xml file in upload." };
+
+  let xmlFile = xmlFiles[0];
   if (xmlFiles.length > 1) {
-    return { error: `Multiple .xml files in upload (${xmlFiles.map((f) => f.name).join(", ")}). Pick one.` };
+    const sources = await Promise.all(
+      xmlFiles.map(async (f) => ({
+        name: f.name,
+        text: new TextDecoder("utf-8").decode(await f.arrayBuffer()),
+      })),
+    );
+    const picked = selectEntryXml(sources, entryName);
+    if ("candidates" in picked) {
+      return {
+        error: `This folder holds ${picked.candidates.length} models. Pick which one to load.`,
+        xmlCandidates: picked.candidates,
+      };
+    }
+    xmlFile = xmlFiles.find((f) => f.name === picked.entry) ?? xmlFiles[0];
   }
-  const xmlFile = xmlFiles[0];
   const xmlText = new TextDecoder("utf-8").decode(await xmlFile.arrayBuffer());
 
   // Build asset map keyed relative to the XML's directory.
